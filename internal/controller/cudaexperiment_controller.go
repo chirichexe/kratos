@@ -97,13 +97,14 @@ func (r *CUDAExperimentReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		return ctrl.Result{}, err
 	}
 
-	if !experiment.Spec.ProfilingEnabled {
+	if !experiment.Spec.ProfilingEnabled { // if profiling is disabled
 		if err := r.ensureExecutionJob(ctx, &experiment); err != nil {
-			return r.handleEnsureExecutionJobErr(ctx, &experiment, err)
+			return r.handleEnsureExecutionJobErr(ctx, &experiment, err) // skip profiling and go straight to execution
 		}
 		return ctrl.Result{}, r.setExecutionJobCreatedCondition(ctx, &experiment)
 	}
 
+	// if there is a reusable WorkloadProfile, skip profiling
 	reusableProfile, err := r.findWorkloadProfile(ctx, &experiment)
 	if err != nil {
 		return ctrl.Result{}, err

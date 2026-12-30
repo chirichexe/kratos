@@ -1,0 +1,254 @@
+KRATOS - Note di lavoro (aggiornato: 2026-09-10)
+=================================================
+
+## STATO ATTUALE
+
+Il loop di profiling di base funziona:
+  CUDAExperiment -> ProfilingJob (ncu) -> ConfigMap summary.json -> WorkloadProfile -> ExecutionJob
+
+CRD definite: CUDAExperiment, WorkloadProfile
+Controller: solo CUDAExperiment (nessun controller per WorkloadProfile)
+Test: unit (envtest) + e2e (Kind) presenti
+
+
+## DA FARE (in ordine di priorità)
+
+1. NODE SCORING
+   - Leggere il WorkloadProfile (boundType + metrics) e calcolare uno score per ogni nodo
+   - Nodi con GPU compute-bound preferiti se workload è compute-bound, ecc.
+   - Output: lista ordinata di nodi eleggibili
+
+2. PROFILE LOOKUP (evitare ri-profilazione)
+   - Prima di lanciare il ProfilingJob, cercare WorkloadProfile esistenti
+     con la stessa image+command nel namespace (o cluster-wide)
+   - Se trovato e valido -> salta profiling, vai diretto a ExecutionJob
+
+3. USARE I VINCOLI DEL CRD
+   - minimumComputeCapability: filtrare nodi in base alla GPU compute capability
+   - minimumMemory: filtrare nodi con GPU memory < richiesta
+   - Questi campi sono già nel CRD ma ignorati dal controller
+
+4. SCHEDULING HINTS / NODE AFFINITY
+   - Dopo scoring, iniettare NodeAffinity/NodeSelector nel Job
+     per indirizzare il workload sui nodi migliori
+   - Alternativa: integrazione Volcano per job distribuiti
+
+5. CONTROLLER WorkloadProfile
+   - Scaffoldare un reconciler dedicato per WorkloadProfile
+   - Gestire aggiornamenti del profilo dopo nuove esecuzioni (feedback loop)
+
+6. CAMPI DISTRIBUITI
+   - numberOfNodes, networkBandwidthRequirement: usarli per job multi-nodo
+   - Integrazione Volcano per submission distribuita
+
+7. WEBHOOK (opzionale ma utile)
+   - Defaulting: compilare campi omessi (replicas=1, runtimeClassName=nvidia, ecc.)
+   - Validation: rifiutare CUDAExperiment con immagine vuota o vincoli inconsistenti
+
+
+## ORGANIZZAZIONE DEL LAVORO
+
+Fase 1 - Scoring e lookup (valore immediato, nessuna dipendenza esterna)
+  - profile lookup nel controller (poca logica, alto impatto)
+  - funzione di scoring nodi (pura, testabile in isolation)
+  - filtraggio per minimumComputeCapability / minimumMemory
+
+Fase 2 - Node selection (dipende da Fase 1)
+  - iniettare NodeAffinity nel Job basandosi sullo score
+  - aggiungere unit test per la logica di selezione
+
+Fase 3 - WorkloadProfile controller + feedback loop
+  - kubebuilder create api --kind WorkloadProfile (solo controller, no resource)
+  - aggiornare profilo dopo ogni esecuzione completata
+
+Fase 4 - Distribuito / Volcano (complessità alta, last)
+  - valutare se serve Volcano o basta il parallelism nativo dei Job K8s
+  - integrare solo se il progetto lo richiede esplicitamente
+
+
+## NOTE TECNICHE RAPIDE
+
+- Aggiungere un campo al CRD -> edit *_types.go -> make manifests && make generate
+- Nuovo controller  -> kubebuilder create api --controller=true --resource=false
+- Nuovo webhook     -> kubebuilder create webhook --defaulting --programmatic-validation
+- Dopo ogni modifica Go -> make lint-fix && make test
+
+
+## DEMO / TEST PER LA PRESENTAZIONE
+## (cluster: 1 nodo worker, 1 GPU fisica)
+
+Con 1 solo nodo non ha senso testare scoring comparativo tra nodi o scheduling
+distribuito. I test sensati sono quelli che dimostrano il COMPORTAMENTO del
+framework, non la scalabilità.
+
+---
+
+### TEST 1: Esecuzione senza profiling (smoke test)
+Cosa dimostra: il controller crea il Job correttamente.
+
+  kubectl apply -f config/samples/gpu_v1alpha1_cudaexperiment.yaml
+  # (profilingEnabled: false)
+
+  Verificare:
+  - Job <name>-execution creato
+  - Pod va in Running -> Completed
+  - Status del CUDAExperiment ha condition ExecutionJobCreated=True
+  - kubectl get cudaexperiment <name> -o jsonpath='{.status.conditions}'
+
+---
+
+### TEST 2: Loop di profiling end-to-end
+Cosa dimostra: il percorso completo ncu -> WorkloadProfile -> ExecutionJob.
+
+  kubectl apply -f - <<YAML
+  apiVersion: gpu.scheduler.io/v1alpha1
+  kind: CUDAExperiment
+  metadata:
+    name: demo-profiled
+  spec:
+    image: nvcr.io/nvidia/k8s/cuda-sample:vectoradd-cuda12.5.0
+    profilingEnabled: true
+    gpuRequired: 1
+  YAML
+
+  Verificare (in sequenza):
+  1. Job <name>-profiling creato con initContainer stage-workload + profiling-runner
+  2. WorkloadProfile demo-profiled-profile creato con boundType e metrics popolati
+     kubectl get workloadprofile demo-profiled-profile -o yaml
+  3. Job <name>-execution creato DOPO il completamento del profiling
+  4. Status ha condition ProfilingCompleted=True poi ExecutionJobCreated=True
+
+---
+
+### TEST 3: Profile reuse (niente ri-profilazione se profilo esiste già)
+Cosa dimostra: il lookup evita di sprecare GPU su profiling già noto.
+(Richiede che la feature di profile lookup sia implementata - Fase 1)
+
+  # Prerequisito: TEST 2 già eseguito, WorkloadProfile esiste
+  kubectl apply -f - <<YAML
+  apiVersion: gpu.scheduler.io/v1alpha1
+  kind: CUDAExperiment
+  metadata:
+    name: demo-reuse
+  spec:
+    image: nvcr.io/nvidia/k8s/cuda-sample:vectoradd-cuda12.5.0
+    profilingEnabled: true
+    gpuRequired: 1
+  YAML
+
+  Verificare:
+  - NESSUN Job *-profiling creato per demo-reuse
+  - Job demo-reuse-execution creato direttamente
+  - WorkloadProfile riutilizzato (sourceCudaExperiment rimane demo-profiled)
+
+---
+
+### TEST 4: Vincolo minimumMemory rispettato (nodo unico)
+Cosa dimostra: il controller sa leggere la GPU memory del nodo e la confronta.
+(Richiede Fase 1 - filtraggio vincoli)
+
+  # Caso OK: memoria richiesta <= GPU fisica del nodo
+  spec.minimumMemory: "4Gi"   -> Job creato normalmente
+
+  # Caso KO: memoria impossibile
+  spec.minimumMemory: "9999Gi" -> Status ha condition Failed con motivo
+                                  "NoEligibleNode" o simile
+  Verificare:
+  - kubectl get cudaexperiment <name> -o jsonpath='{.status.conditions}'
+
+---
+
+### NON testare (inutile con 1 nodo):
+  - Scoring comparativo tra nodi (ce n'è solo 1, vince sempre)
+  - Job distribuiti multi-nodo / Volcano
+  - NetworkBandwidthRequirement (nessun confronto possibile)
+  - numberOfNodes > 1
+
+
+
+## ESPERIMENTI DA PAPER (1 nodo, 1 GPU)
+
+Ogni esperimento produce dati misurabili e un grafico specifico.
+Tutti fattibili con 1 GPU sola.
+
+---
+
+### EXP 1: Ammortamento del costo di profiling
+Domanda: "Quando conviene profilare?"
+
+Setup: stesso workload, ripetuto N volte (N = 1..10).
+  - Serie A: ogni run lancia ProfilingJob + ExecutionJob (no reuse)
+  - Serie B: solo il run 1 fa profiling, i successivi riusano il WorkloadProfile
+
+Misura: tempo totale cumulativo (wall clock) per completare K esecuzioni
+
+Grafico: linea A vs linea B (asse X = numero di run, asse Y = tempo cumulativo).
+  Break-even point evidente: da quel punto in poi KRATOS con reuse è più veloce.
+
+Perché è da paper: mostra il trade-off classico cost/benefit e giustifica il
+profile lookup come feature non banale.
+
+---
+
+### EXP 2: Accuratezza della classificazione workload
+Domanda: "Il profiler classifica correttamente compute-bound vs memory-bound?"
+
+Setup: 3 kernel CUDA distinti con caratteristiche note:
+  - kernel-compute: moltiplicazione matrici densa (compute-bound noto)
+  - kernel-memory:  copia/stride di array grandi (memory-bound noto)
+  - kernel-mixed:   riduzione con accessi sparsi (mixed)
+
+Per ognuno: applicare CUDAExperiment con profilingEnabled=true, leggere
+il WorkloadProfile.status.boundType risultante.
+
+Misura: boundType predetto vs atteso (matrice di confusione 3x3)
+
+Grafico: confusion matrix o barchart "predicted boundType per kernel".
+
+Perché è da paper: è la validazione della correttezza della pipeline di profiling,
+senza cui tutto il resto non ha senso.
+
+---
+
+### EXP 3: Overhead di scheduling introdotto da KRATOS
+Domanda: "Quanto latency aggiunge il framework rispetto a un Job nudo?"
+
+Setup: stesso workload, 4 modalità:
+  - Baseline:   kubectl apply Job diretto, no KRATOS
+  - KRATOS-NP:  CUDAExperiment, profilingEnabled=false
+  - KRATOS-P1:  CUDAExperiment, profilingEnabled=true, prima esecuzione (cold)
+  - KRATOS-P2:  CUDAExperiment, profilingEnabled=true, run successivo (profile già noto)
+
+Misura: latenza dalla creazione del CR al primo pod in Running
+        (o al completamento del pod, a seconda di cosa si vuole mostrare)
+Ripetere 5+ volte per ogni modalità, riportare media ± deviazione standard.
+
+Grafico: barchart con error bar, 4 barre.
+
+Perché è da paper: separa il costo del framework dal costo del profiling,
+e mostra che KRATOS-NP ha overhead trascurabile rispetto a baseline.
+
+---
+
+### EXP 4: Stabilità del profilo (ripetibilità delle metriche)
+Domanda: "Le metriche NCU sono stabili tra run diversi?"
+
+Setup: stesso workload, profilingEnabled=true, ripetuto 10 volte
+       (cancellare WorkloadProfile e ProfilingJob tra un run e l'altro).
+
+Misura: per ogni run, raccogliere le metriche chiave dal WorkloadProfile
+        (es. sm_throughput, dram_throughput, achieved_occupancy).
+        Calcolare coefficiente di variazione (CV = std/mean).
+
+Grafico: boxplot delle metriche chiave su 10 run (un boxplot per metrica).
+
+Perché è da paper: la stabilità è un prerequisito per poter usare il profilo
+come base per decisioni di scheduling. Senza questo dato il sistema non è credibile.
+
+---
+
+### NON fattibile con 1 nodo (da non promettere):
+  - Confronto di score tra nodi diversi
+  - Miglioramento del makespan su cluster eterogeneo
+  - Effetto del network bandwidth su job distribuiti
+

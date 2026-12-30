@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Parse Nsight Compute exports into a small workload profile summary."""
+"""Parse Nsight Compute Roofline metrics into a KRATOS workload profile."""
 
 from __future__ import annotations
 
@@ -10,221 +10,263 @@ import re
 from pathlib import Path
 from typing import Any
 
-
 BOUND_COMPUTE = "compute-bound"
 BOUND_MEMORY = "memory-bound"
 BOUND_MIXED = "mixed"
 BOUND_UNKNOWN = "unknown"
 
-# How much busier one resource must be than the other, relatively, to call
-# it the bottleneck when neither crossed its absolute pressure threshold.
-DOMINANCE_RATIO = 2.0
-
+# Metrics that may be exposed by Nsight Compute.
 METRIC_ALIASES = {
     "smThroughput": {
-        "smthroughput",
+        "sm__throughput.avg.pct_of_peak_sustained_elapsed",
         "sm throughput",
         "sm throughput %",
-        "sm__throughput.avg.pct_of_peak_sustained_elapsed",
+        "smthroughput",
     },
     "dramThroughput": {
-        "dramthroughput",
+        "dram__throughput.avg.pct_of_peak_sustained_elapsed",
         "dram throughput",
         "dram throughput %",
-        "dram__throughput.avg.pct_of_peak_sustained_elapsed",
+        "dramthroughput",
     },
     "l2Throughput": {
-        "l2throughput",
+        "lts__throughput.avg.pct_of_peak_sustained_elapsed",
         "l2 throughput",
         "l2 throughput %",
-        "lts__throughput.avg.pct_of_peak_sustained_elapsed",
-        "lts__t_sectors.avg.pct_of_peak_sustained_elapsed",
-    },
-    "achievedOccupancy": {
-        "achievedoccupancy",
-        "achieved occupancy",
-        "sm__warps_active.avg.pct_of_peak_sustained_active",
+        "l2throughput",
     },
     "memoryStallPct": {
-        "memorystallpct",
-        "memory stall pct",
-        "memory stall %",
-        "memory stall percentage",
         "smsp__warp_issue_stalled_long_scoreboard_per_warp_active.pct",
+        "memory stall %",
+        "memory stall pct",
+        "memorystallpct",
+    },
+    "achievedOccupancy": {
+        "sm__warps_active.avg.pct_of_peak_sustained_active",
+        "achieved occupancy",
+        "achievedoccupancy",
     },
 }
 
 ALIAS_TO_METRIC = {
-    alias: metric for metric, aliases in METRIC_ALIASES.items() for alias in aliases
+    alias.lower(): metric
+    for metric, aliases in METRIC_ALIASES.items()
+    for alias in aliases
+}
+
+# Roofline-derived metrics. Nsight metric names and availability can vary
+# by GPU architecture and Nsight Compute version.
+ROOFLINE_ALIASES = {
+    "arithmeticIntensity": {
+        "arithmetic intensity",
+        "arithmetic intensity flop/byte",
+        "ai",
+    },
+    "achievedFlops": {
+        "achieved flops",
+        "achieved performance",
+        "flops",
+        "floating point operations per second",
+    },
+    "dramBytes": {
+        "dram bytes",
+        "dram bytes transferred",
+        "dram traffic",
+        "memory traffic bytes",
+    },
 }
 
 
-def parse_file(path: Path) -> dict[str, Any]:
-    text = path.read_text(encoding="utf-8")
-    metrics = parse_json_metrics(text)
-    if not metrics:
-        metrics = parse_csv_metrics(text)
-    if not metrics:
-        metrics = parse_text_metrics(text)
-
-    return {
-        "boundType": classify(metrics),
-        "metrics": {key: value for key, value in metrics.items() if value is not None},
-    }
-
-
-def parse_json_metrics(text: str) -> dict[str, str]:
-    try:
-        document = json.loads(text)
-    except json.JSONDecodeError:
-        return {}
-
-    metrics: dict[str, str] = {}
-    for key, value in walk_json(document):
-        add_metric(metrics, key, value)
-    return metrics
-
-
-def walk_json(value: Any) -> list[tuple[str, Any]]:
-    pairs: list[tuple[str, Any]] = []
-    if isinstance(value, dict):
-        metric_name = first_present(value, ("metric", "metricName", "name", "Metric Name"))
-        metric_value = first_present(value, ("value", "metricValue", "Metric Value", "avg"))
-        if metric_name is not None and metric_value is not None:
-            pairs.append((str(metric_name), metric_value))
-
-        for key, child in value.items():
-            if not isinstance(child, (dict, list)):
-                pairs.append((str(key), child))
-            else:
-                pairs.extend(walk_json(child))
-    elif isinstance(value, list):
-        for child in value:
-            pairs.extend(walk_json(child))
-    return pairs
-
-
-def first_present(document: dict[str, Any], keys: tuple[str, ...]) -> Any:
-    for key in keys:
-        if key in document:
-            return document[key]
-    return None
-
-
-def parse_csv_metrics(text: str) -> dict[str, str]:
-    metrics: dict[str, str] = {}
-    rows = list(csv.reader(text.splitlines()))
-    if not rows:
-        return metrics
-
-    header_row_idx: int | None = None
-    metric_idx: int | None = None
-    value_idx: int | None = None
-    for idx, row in enumerate(rows):
-        header = [normalize_header(cell) for cell in row]
-        found_metric_idx = find_first_index(header, ("metric name", "metric", "name"))
-        found_value_idx = find_first_index(header, ("metric value", "value", "avg"))
-        if found_metric_idx is not None and found_value_idx is not None:
-            header_row_idx = idx
-            metric_idx = found_metric_idx
-            value_idx = found_value_idx
-            break
-
-    data_rows = rows[header_row_idx+1:] if header_row_idx is not None else rows
-    for row in data_rows:
-        if metric_idx is not None and value_idx is not None:
-            if len(row) <= max(metric_idx, value_idx):
-                continue
-            add_metric(metrics, row[metric_idx], row[value_idx])
-            continue
-
-        if len(row) >= 2:
-            add_metric(metrics, row[0], row[1])
-
-    return metrics
-
-
-def parse_text_metrics(text: str) -> dict[str, str]:
-    metrics: dict[str, str] = {}
-    for line in text.splitlines():
-        parts = line.strip().split()
-        if len(parts) < 2:
-            continue
-
-        canonical = canonical_metric_name(parts[0])
-        if canonical is None or canonical in metrics:
-            continue
-
-        matches = re.findall(r"[-+]?\d+(?:,\d{3})*(?:\.\d+)?", " ".join(parts[1:]))
-        if not matches:
-            continue
-        add_metric(metrics, parts[0], matches[-1])
-    return metrics
-
-
-def normalize_header(value: str) -> str:
-    return value.strip().lower()
-
-
-def find_first_index(values: list[str], candidates: tuple[str, ...]) -> int | None:
-    for candidate in candidates:
-        if candidate in values:
-            return values.index(candidate)
-    return None
-
-
-def add_metric(metrics: dict[str, str], name: str, value: Any) -> None:
-    canonical = canonical_metric_name(name)
-    if canonical is None or canonical in metrics:
-        return
-
-    parsed = parse_number(value)
-    if parsed is None:
-        return
-    metrics[canonical] = format_number(parsed)
-
-
-def canonical_metric_name(name: str) -> str | None:
-    normalized = normalize_metric_name(name)
-    if normalized in ALIAS_TO_METRIC:
-        return ALIAS_TO_METRIC[normalized]
-
-    compact = normalized.replace(" ", "")
-    for alias, metric in ALIAS_TO_METRIC.items():
-        if compact == alias.replace(" ", ""):
-            return metric
-    return None
-
-
-def normalize_metric_name(name: str) -> str:
+def normalize_name(name: str) -> str:
     return re.sub(r"\s+", " ", name.strip().lower())
 
 
 def parse_number(value: Any) -> float | None:
     if isinstance(value, bool):
         return None
+
     if isinstance(value, (int, float)):
         return float(value)
 
-    match = re.search(r"[-+]?\d+(?:,\d{3})*(?:\.\d+)?", str(value))
-    if match is None:
+    text = str(value).strip().replace(",", "")
+
+    match = re.search(r"[-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?", text)
+
+    if not match:
         return None
+
     try:
-        return float(match.group(0).replace(",", ""))
+        return float(match.group(0))
     except ValueError:
         return None
 
 
-def format_number(value: float) -> str:
-    return f"{value:.6f}".rstrip("0").rstrip(".")
+def canonical_name(name: str) -> str | None:
+    normalized = normalize_name(name)
+
+    if normalized in ALIAS_TO_METRIC:
+        return ALIAS_TO_METRIC[normalized]
+
+    for metric, aliases in ROOFLINE_ALIASES.items():
+        if normalized in aliases:
+            return metric
+
+    return None
 
 
-def classify(metrics: dict[str, str]) -> str:
-    values = {key: parse_number(value) for key, value in metrics.items()}
-    sm = values.get("smThroughput")
-    dram = values.get("dramThroughput")
-    l2 = values.get("l2Throughput")
-    memory_stall = values.get("memoryStallPct")
+def parse_text_metrics(text: str) -> dict[str, float]:
+    metrics: dict[str, float] = {}
+
+    for line in text.splitlines():
+        parts = line.strip().split()
+
+        if len(parts) < 2:
+            continue
+
+        name = canonical_name(parts[0])
+
+        if name is None:
+            continue
+
+        value = parse_number(" ".join(parts[1:]))
+
+        if value is not None:
+            metrics.setdefault(name, value)
+
+    return metrics
+
+
+def parse_csv_metrics(text: str) -> dict[str, float]:
+    metrics: dict[str, float] = {}
+
+    try:
+        rows = list(csv.reader(text.splitlines()))
+    except csv.Error:
+        return metrics
+
+    for row in rows:
+        if len(row) < 2:
+            continue
+
+        name = canonical_name(row[0])
+
+        if name is None:
+            continue
+
+        value = parse_number(row[-1])
+
+        if value is not None:
+            metrics.setdefault(name, value)
+
+    return metrics
+
+
+def walk_json(value: Any) -> list[tuple[str, Any]]:
+    pairs: list[tuple[str, Any]] = []
+
+    if isinstance(value, dict):
+        name = value.get("metric") or value.get("metricName") or value.get("name")
+        metric_value = (
+            value.get("value")
+            or value.get("metricValue")
+            or value.get("avg")
+        )
+
+        if name is not None and metric_value is not None:
+            pairs.append((str(name), metric_value))
+
+        for key, child in value.items():
+            if isinstance(child, (dict, list)):
+                pairs.extend(walk_json(child))
+            else:
+                pairs.append((str(key), child))
+
+    elif isinstance(value, list):
+        for child in value:
+            pairs.extend(walk_json(child))
+
+    return pairs
+
+
+def parse_json_metrics(text: str) -> dict[str, float]:
+    metrics: dict[str, float] = {}
+
+    try:
+        document = json.loads(text)
+    except json.JSONDecodeError:
+        return metrics
+
+    for name, value in walk_json(document):
+        canonical = canonical_name(name)
+
+        if canonical is None:
+            continue
+
+        parsed = parse_number(value)
+
+        if parsed is not None:
+            metrics.setdefault(canonical, parsed)
+
+    return metrics
+
+
+def parse_file(path: Path) -> dict[str, float]:
+    text = path.read_text(encoding="utf-8", errors="replace")
+
+    metrics = parse_json_metrics(text)
+
+    if not metrics:
+        metrics = parse_csv_metrics(text)
+
+    if not metrics:
+        metrics = parse_text_metrics(text)
+
+    return metrics
+
+
+def classify_roofline(
+    arithmetic_intensity: float,
+    peak_flops: float,
+    peak_bandwidth: float,
+) -> str:
+    """
+    Classify workload using the Roofline ridge point.
+
+    AI = FLOPs / bytes
+    Ridge = peak FLOPs / peak bandwidth
+
+    AI > Ridge: compute-bound region
+    AI < Ridge: memory-bound region
+    """
+
+    if arithmetic_intensity <= 0 or peak_flops <= 0 or peak_bandwidth <= 0:
+        return BOUND_UNKNOWN
+
+    ridge_point = peak_flops / peak_bandwidth
+
+    if arithmetic_intensity > ridge_point:
+        return BOUND_COMPUTE
+
+    if arithmetic_intensity < ridge_point:
+        return BOUND_MEMORY
+
+    return BOUND_MIXED
+
+
+def classify(metrics: dict[str, float], peak_flops: float, peak_bandwidth: float) -> str:
+    arithmetic_intensity = metrics.get("arithmeticIntensity")
+
+    if arithmetic_intensity is not None:
+        return classify_roofline(
+            arithmetic_intensity,
+            peak_flops,
+            peak_bandwidth,
+        )
+
+    sm = metrics.get("smThroughput")
+    dram = metrics.get("dramThroughput")
+    l2 = metrics.get("l2Throughput")
+    memory_stall = metrics.get("memoryStallPct")
 
     if sm is None and dram is None and l2 is None and memory_stall is None:
         return BOUND_UNKNOWN
@@ -235,51 +277,71 @@ def classify(metrics: dict[str, str]) -> str:
     compute_pressure = sm is not None and sm >= 70.0
     throughput_pressure = memory_peak is not None and memory_peak >= 70.0
     stall_pressure = memory_stall is not None and memory_stall >= 30.0
+
     memory_pressure = throughput_pressure or stall_pressure
 
     if compute_pressure and memory_pressure:
         return BOUND_MIXED
+
     if memory_pressure:
         return BOUND_MEMORY
+
     if compute_pressure:
         return BOUND_COMPUTE
 
-    # Neither absolute threshold fired. This genuinely happens on power-
-    # or thermal-capped GPUs (e.g. a 35W laptop part), where even a
-    # deliberately memory-bound kernel never reaches 70% of the
-    # sustained-elapsed theoretical peak the metric is normalized
-    # against. When one resource is clearly the dominant bottleneck
-    # relative to the other - not in absolute terms, but compared to
-    # each other - that dominance is still a real, useful signal; fall
-    # back to BOUND_UNKNOWN only when neither resource clearly dominates.
-    #
-    # This is reasoning inspired by the roofline model (compare compute
-    # pressure against memory pressure), not a literal implementation of
-    # it: a real roofline classifier compares arithmetic intensity
-    # (FLOP/byte) against a device-specific ridge point, which this
-    # function never computes. Comparing two already-peak-normalized
-    # percentages against each other sidesteps needing that ridge point
-    # explicitly, but it is an engineering proxy, not a derivation.
-    if sm is not None and memory_peak is not None and (sm > 0 or memory_peak > 0):
-        if sm > memory_peak * DOMINANCE_RATIO:
-            return BOUND_COMPUTE
-        if memory_peak > sm * DOMINANCE_RATIO:
-            return BOUND_MEMORY
     return BOUND_UNKNOWN
 
 
 def write_summary(summary: dict[str, Any], path: Path) -> None:
-    path.write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    path.write_text(
+        json.dumps(summary, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Parse Nsight Compute output into JSON summary")
-    parser.add_argument("--input", required=True, type=Path, help="Path to Nsight Compute CSV or JSON export")
-    parser.add_argument("--output", required=True, type=Path, help="Path to write summary JSON")
+    parser = argparse.ArgumentParser(
+        description="Parse Nsight Compute profiling metrics into a KRATOS profile"
+    )
+
+    parser.add_argument("--input", required=True, type=Path)
+    parser.add_argument("--output", required=True, type=Path)
+
+    parser.add_argument(
+        "--peak-flops",
+        type=float,
+        default=0,
+        help="Peak GPU FLOPS in FLOP/s for the selected precision",
+    )
+
+    parser.add_argument(
+        "--peak-bandwidth",
+        type=float,
+        default=0,
+        help="Peak GPU DRAM bandwidth in bytes/s",
+    )
+
     args = parser.parse_args()
 
-    summary = parse_file(args.input)
+    metrics = parse_file(args.input)
+
+    bound_type = classify(
+        metrics,
+        args.peak_flops,
+        args.peak_bandwidth,
+    )
+
+    summary = {
+        "boundType": bound_type,
+        "metrics": metrics,
+    }
+
     write_summary(summary, args.output)
+
+    print(json.dumps(summary, indent=2))
+
     return 0
 
 
